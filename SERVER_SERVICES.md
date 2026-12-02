@@ -1,5 +1,13 @@
 # CSBot 服务器服务清单
 
+## 2026-12-02 统一长文合并转发与 AI 群文件下载 / 合并转发阅读上线
+
+- 按 `cjl` 拍板方案（**T1 + 1A + 2A**）完成全机器人长文合并转发收口、消息归档升级、AI 经 `csdata.call` 群文件下载与合并转发阅读及沙箱文档解析镜像升级：
+  1. **代码与镜像版本**：后端 `csbot` 从 `e004640af7d70c0d43518081b48aadec1826b7ef` 经 GitHub、`git pull --ff-only origin main` 快进至 `2133c548034c4f8860cb4c00c110fd82310676b2`（含功能提交 `9c8ed1c` 与真库只读验收捕获的 `RECORD_SQL` 列名修复 `2133c54`；保留本地未提交 `assets/edge/homepage.conf` 未触碰；前端 `csbot-front`/`dist` 与 `steam_monitor_js` 零改动）；`gcp` 重建 `csbot-ai-python:1` 至 `sha256:7d00ffac83e1ef3673a44baf9b63e59bcd321f959e7bfb83ca29caa3abd2aa65`（新增固定版本 `pypdf==5.4.0`、`openpyxl==3.1.5`、`python-docx==1.1.2`、`lxml==5.3.1`、`et-xmlfile==2.0.0`、`typing-extensions==4.12.2`，旧镜像留标签 `csbot-ai-python:rollback-20261202`）。
+  2. **核心能力与零迁移边界**：新增 `plugins/utils/forward.py` 统一收口 `cs_ai`（含带图长文与 `**`/`__`/`~~` 清洗）、`cs_report`、`fudu`、`small_funcs`、`major_hw`、`allmsg` 长文（`≥350 字` 或 `≥6 行` 拆多节点合并转发，带外显卡片，失败回退直发）并修复 `outgoing.py` `nickname` 归档；`allmsg`/`chat_history` 兼容落库 `forwardv2`/`filev2`（零 PG 迁移）；新增 `ai_runtime/group_media.py` 经 `csdata.call` 提供 `group_files`、`download_group_file`、`read_forward`（跨机经 `cgserver` NapCat 4.18.30 `get_group_file_url`/`get_forward_msg` 实现，零改 NapCat 配置），配严格 QQ/腾讯域名+公网 IP+多跳重定向 SSRF 防护与 `20 MiB/4 文件/32 MiB/3 层 100 节点` 配额，并通过按轮临时目录 `readonly`/`0444` 挂载至沙箱 `/files`。
+  3. **备份与线上测试**：于 `gcp` 私有目录 `/home/dev/backups/forward-file-20261202/`（`0700`）留存原 `HEAD`、原沙箱镜像 ID 及 SQLite Online Backup API 快照 `state-before.sqlite3`（`integrity=ok, runs=1102`, `0600`）。线上通过 **226/226** 回归、`check_ai_sandbox.py` 4/4（真容器 `/files` 只读 + PDF/XLSX/DOCX 解析）与 `ai_preflight.py` 5/5 READY，并真库只读验证 `GroupMedia._record` 读取历史 `[forward]`/`[file]` 与跨群拦截。
+  4. **上线核验**：成对暂停/恢复 `csbot-health-alert.timer` 后重启 `csbot.service`：`MainPID=1531271`、`NRestarts=0`、`ActiveState=active`，`csbot-dsh.service`（零 JS 改动免重启）与 `csbot-health-alert.timer` 均 `active`，全部插件加载零报错、OneBot V11 `669299191` 已连接；双机健康体检均 `issues={}`（`gcp` 可用盘 `33107 MiB`、可用内存 `5811 MiB`；`cgserver` 可用盘 `5060 MiB`、可用内存 `1964 MiB`）；公网 `https://cs.ave-mujica.top/ai-chat` HTTP `200`、匿名 `/api/admin/runtime-config` HTTP `401`，详见 [DELIVERY_CHECK.md](DELIVERY_CHECK.md)。
+
 ## 2026-11-25 Major 瑞士轮盘中对阵 Buchholz 修复、对数走势图归零复活修复与受影响快照重算上线
 
 - 按 `cjl` 拍板授权完成瑞士轮盘中对阵错配与对数走势图双 Bug 修复及线上受影响快照重算：

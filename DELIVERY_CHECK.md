@@ -1,5 +1,19 @@
 # 本地交付验收
 
+## 2026-12-02 统一长文合并转发与 AI 群文件下载 / 合并转发阅读上线验收
+
+- **`csbot`（`2133c548034c4f8860cb4c00c110fd82310676b2`，含功能提交 `9c8ed1c` 与真库列名修复 `2133c54`）**：
+  - **统一长文排版与合并转发（1A）**：新增 `plugins/utils/forward.py`（`DEFAULT_FORWARD_MIN_CHARS=350`、`DEFAULT_FORWARD_MIN_LINES=6`、按空行与 `= 榜单 =` 结构分段目标 400 字 / 上限 600 字 / 最多 25 节点、NapCat `source`/`prompt`/`summary`/`news` 外显卡片、转发失败自动回退常规发送），接入 `plugins/cs_ai/__init__.py`（解除带图跳过转发限制，支持图文同发与 `_format_ai_message` 携带文件/转发 `record_id`）、`plugins/cs_ai/output_guard.py`（安全剥离 `**`/`__`/`~~` 保留标识符与算式）、`plugins/cs_report/__init__.py`（日报/周报榜及 AI 锐评）、`plugins/fudu/__init__.py`（竞选得分榜、`/点数排行` 保留自动撤回、`/复读帮助` 兼容私聊）、`plugins/small_funcs/__init__.py`（`/帮助` 保留自动撤回）、`plugins/major_hw/__init__.py`（`/作业`、`/作业排名` 纯文字兜底、`/赛事作业结果`）、`plugins/allmsg/__init__.py`（`/统计` 长表）与 `plugins/allmsg/outgoing.py`（修复归档节点 `nickname` 显示名）。
+  - **消息归档零迁移升级**：`plugins/allmsg/__init__.py` 新增 `["forwardv2", forward_id]` 与 `["filev2", {file_id, file_name, file_size, busid}]`（不落短期签名 URL）；`plugins/chat_history/__init__.py` 兼容解析 `forwardv2`/`filev2` 并将文件名纳入 BM25 索引。
+  - **AI 群文件下载与合并转发阅读（T1 + 2A）**：新增 `ai_runtime/group_media.py`，经现有 `csdata.call(...)` 暴露 `group_files`、`download_group_file`、`read_forward`（零新增 DSH 原生工具、零前端改动）；强群隔离校验（`record_id` 查库验群、`file_id` 须属本群白名单、`forward_ref` 限本轮内存表）、严格 QQ/腾讯域名白名单与公网 IP/防 Tailnet/防元数据/多跳重定向 SSRF 护栏、配额限制（单文件 ≤20 MiB、每轮 ≤4 个且累计 ≤32 MiB、转发最多 3 层 100 节点与 180 KiB 截断）；`ai_runtime/service.py`/`runner.py`/`sandbox.py` 按轮临时创建 `turn_files` 目录以 `readonly`/`0444` 挂载至沙箱 `/files`（并同步授权 `read`/`read_image`/异后缀图片视图），轮次结束自动清理；升级 `ai_runtime/sandbox.Dockerfile` 加入固定版本 `pypdf==5.4.0`、`openpyxl==3.1.5`、`python-docx==1.1.2`（及 `et-xmlfile`/`lxml`/`typing-extensions`）；同步更新 `ai_runtime/DATA.md`、`SYSTEM_PROMPT` 与 `ai_runtime/source-manifest.json`（14 文件 LF SHA256）。新增 `checks/forward_and_group_media_test.py`（54 项离线单测），扩充 `checks/output_guard_logic_test.py` 与 `scripts/check_ai_sandbox.py`。保留 `assets/edge/homepage.conf` 未触碰；`csbot-front` 与 `steam_monitor_js` 无需改动。
+- **本机与线上全套回归**：
+  - 本机 Windows：**240 项**通过（`forward_and_group_media_test.py` 54/54、`output_guard_logic_test.py` 9/9、`check_group_knowledge.py` 7/7、`gcp_migrate_test.py` 49/50 1 skipped、`openai_runtime_test.py` 30/30、`openai_fallback_test.py` 38/38、`birthday_runtime_test.py` 27/28 1 skipped、`major_hw_stars_test.py` 24/24、`ai_source_manifest.py` 14/14）；
+  - 线上 `gcp` Linux：**226/226** 零跳过零失败（`forward_and_group_media_test.py` 54/54、`output_guard_logic_test.py` 9/9、`check_group_knowledge.py` 7/7、`check_ai_boundaries.py` 4/4、`check_ai_source.py` 2/2、`check_ai_sandbox.py` 4/4 真容器校验 `/files` 只读与三文档库、`gcp_migrate_test.py` 50/50、`openai_runtime_test.py` 30/30、`openai_fallback_test.py` 38/38、`birthday_runtime_test.py` 28/28）+ 严格 `ai_preflight.py` 5/5 READY + 真容器合成 PDF/XLSX/DOCX 解析实测通过。
+- **线上生产发布与真库只读验收（零 QQ 测试消息）**：
+  - `gcp` 私有目录 `/home/dev/backups/forward-file-20261202/`（`0700`）保存 `prev_head`、`prev_sandbox_image_id` 与 SQLite Online Backup API 一致性快照 `state-before.sqlite3`（`integrity=ok, runs=1102`），旧镜像留标签 `csbot-ai-python:rollback-20261202`，重建 `csbot-ai-python:1`（`sha256:7d00ffac83e1ef3673a44baf9b63e59bcd321f959e7bfb83ca29caa3abd2aa65`）；
+  - 真 PostgreSQL 只读验证 `GroupMedia._record` 读取真实历史 `[forward]`（`597086`）与 `[file]`（`595210`）并拦截跨群查询；期间捕获并立即提交修复 `RECORD_SQL` 列名大小写问题（`g.timestamp -> m.timestamp`，提交 `2133c54`）；
+  - 重启 `csbot.service`（`MainPID=1531271`, `NRestarts=0`, `active`, OneBot V11 `669299191` 在线，全部插件加载零报错），`csbot-dsh.service` 与 `csbot-health-alert.timer` 均 `active`，双机体检均 `issues={}`，公网 `/ai-chat` HTTP `200`、匿名 `/api/admin/runtime-config` HTTP `401`，详见 [SERVER_SERVICES.md](SERVER_SERVICES.md)。
+
 ## 2026-11-25 Major 瑞士轮盘中对阵 Buchholz 修复、对数走势图归零复活修复与快照重算验收
 
 - **`csbot`（`6c3c7b27e21b6432a385fb36af1e9065adf4a92b`）**：
