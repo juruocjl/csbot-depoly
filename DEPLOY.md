@@ -542,6 +542,28 @@ QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器�
 
 **已知限制**
 - `send_offset=0x02cee7d0 / recv_offset=0x02cf0290` 仍未验证命中，pmhq SSO 类接口（rkey、`get_stranger_info`）仍会超时；
-- 因此合并转发里的图片段 URL 暂缺 rkey（`multimedia.nt.qq.com.cn/download` 无 rkey 会 400），文字/表情/文件等段不受影响。
+- 合并转发图片段 URL 仍缺 rkey（`multimedia.nt.qq.com.cn/download` 无 rkey 会 400）——**已由下一节「合并转发图片补齐」解决，文字 + 图片均已全通**。
 
 **回滚**：`Copy-Item bin\llbot\llbot.js.bak bin\llbot\llbot.js -Force`，然后只重启 llbot node（`scripts\start-llbot.ps1 -Restart`），不要动 QQ / PMHQ。
+
+---
+
+## 2026-12-03 · 合并转发图片补齐（原生取图 + base64 端到端，文字 + 图片全通）
+
+**结论**：合并转发看图不再依赖 rkey。llbot 在 `get_forward_msg` 内取到真实原图后内联 `base64`，`gcp` 侧 `group_media.py` 解码落盘给 AI 看图；全程只重启 node，QQ 零掉线、纯图片转发同样可用。
+
+**根因补充（2026-12-03 实测）**
+- pmhq 的 SSO `send` 通道已完全不可用：`POST http://127.0.0.1:13000 {"type":"send",...}` 即使发已知 rkey 报文也 20s 无响应，`OidbSvcTrpcTcp.0x11c4_200`（群图）/`0x11c5_200`（私聊图）各 6s 超时 → “原生 OIDB 换带 rKeyParam 的 URL”这条路走不通；
+- QQ 内核 `getRichMediaFilePathForGuild(downloadType=1)` 只计算落盘路径不下载；`downloadRichMedia` 对“转发子消息”（不在本地消息库）无 `onRichMediaDownloadComplete` 回执、不落文件；
+- 但 `picElement.md5HexStr` 可直连腾讯老图片 CDN：`https://gchat.qpic.cn/gchatpic_new/0/0-0-<MD5 大写>/0` **无需 rkey** 返回原图（实测 119196 / 158032 字节，与 `picElement.fileSize` 完全一致）。
+
+**改动**
+- `bin\llbot\llbot.js`（原件 `llbot.js.bak-fwdimg`，工作目录另存 `llbot.js.orig-fwdimg.js`）：新增 `forwardImage.ts` 区段（`sniffForwardImageSuffix`/`readForwardImageLocalFile`/`buildForwardImageMd5Url`/`resolveForwardImageBytes`/`inlineForwardImages`）；`GetForwardMsg._handle` 转段后按 `data.file` 匹配 image 段，取图顺序 **本地原图（`sourcePath`/`thumbPath`）→ `gchat.qpic.cn` MD5 原图 → 旧 `multimedia.nt.qq.com.cn` + rkey**；单图 ≤8 MiB、单次总量 ≤10 MiB（确保 WS 单帧 <16 MiB）、单段 6s 超时、只接受 JPEG/PNG/WEBP/GIF 魔数；命中写 `data.base64` + `data.base64_mime`，`url` 原样保留不破坏其他插件。新增可选参数 `image_base64`（默认 true，传 false 完全回到旧行为）。
+- `csbot/ai_runtime/group_media.py`：`_register_forward_image` 收集 `base64`（限长且不进入返回体）；`_load_forward_image` 在 URL 缺 rkey（`appid=1406/1407` 且无 `rkey`）时直接解码 base64，URL 完整仍走原下载、失败再回退 base64（`_forward_url_lacks_rkey`、`_store_forward_image_base64` 复用魔数 + 16 MiB + PIL 像素上限 + `_store_private_image` 落盘与 pin）；`_fetch_forward` 调 `get_forward_msg` 时带 `image_base64=True`（旧版 llbot 会忽略该参数）；顺带修 `_node_parts` 支持 OneBot11 节点级 `content`（llbot/NapCat 实际字段，此前只认 `message`，纯图片/文字节点会被当空）。
+
+**验收数据**
+- `http://127.0.0.1:3000/get_forward_msg?message_id=7714978274582341302`：`retcode=0`，2 个 image 段内联 base64（158928 / 210712 字符 → 119196 / 158032 字节），PIL 校验 JPEG 864×1920 RGB，整次调用 1.9s；`image_base64=false` 时 122ms，与旧版行为一致。
+- 端到端干跑（真实返回 JSON → `group_media.read_forward(fetch_images=True)`）：`node_count=1`、2 张图 `full_status=available`，落盘 PNG 864×1920 RGBA（611898 / 746762 字节），`download_group_file(forward_ref=fwdimg_2)` 同样可取；全程 0 次公网下载（走内联 base64）。
+- 单测：`checks/forward_and_group_media_test.py` 61 项全绿；`checks/elo_equivalent_test.py`（10 项）、`checks/gcp_migrate_test.py`（50 项）单独运行全绿（三模块同进程合并跑会触发既有的 `sys.modules` stub 污染，与本次改动无关）。
+
+**回滚**：`Copy-Item bin\llbot\llbot.js.bak-fwdimg bin\llbot\llbot.js -Force` + 只重启 llbot node；`group_media.py` 恢复 `ai_runtime` 上一次提交即可（无 manifest/表结构变更）。

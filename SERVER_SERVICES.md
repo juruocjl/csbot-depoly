@@ -799,8 +799,30 @@ QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器�
 - `get_forward_msg(7714978274582341302)`：`retcode=0`，首次 1.5s、后续 14–56ms，返回 1 条非空正文（2 个 image 段）；
 - `online=true/good=true`、`user_id=669299191`、`get_group_member_info` 18ms、反向 WS 正常、探活任务 `LastTaskResult=0`。
 
-**限制**：send/recv 偏移仍未验证命中，rkey 与 `get_stranger_info` 等 SSO 接口仍超时；合并转发图片段 URL 暂缺 rkey（图片下载会 400），文字/表情/文件段正常。
+**限制**：send/recv 偏移仍未验证命中，rkey 与 `get_stranger_info` 等 SSO 接口仍超时；合并转发图片段 URL 仍缺 rkey（图片下载会 400）——**已由下一节 `2026-12-03 · 合并转发图片补齐` 解决，文字 + 图片均已全通**。
 
 **回滚**：恢复 `llbot.js.bak` 后只重启 llbot node，不动 QQ / PMHQ。
 
-**影响面**：`ai_runtime/group_media.py` 的 `read_forward` 现在能拿到转发正文节点；纯图片转发因 URL 缺 rkey，图片下载会失败，文字转发不受影响。
+**影响面**：`ai_runtime/group_media.py` 的 `read_forward` 能拿到转发正文节点；纯图片转发请见下一节的 base64 方案。
+
+---
+
+## 2026-12-03 · 合并转发图片补齐（原生取图 + base64 端到端）
+
+**结论**：合并转发看图彻底摆脱 rkey 与 pmhq 偏移。llbot 在 `get_forward_msg` 内取真实原图并内联 `base64`，`gcp` 的 `group_media.py` 解码落盘供 AI 看图（`read_image`）；只重启 node，QQ 全程在线，纯图片转发同样可读。
+
+**根因（实测）**
+- pmhq SSO `send` 通道不可用：已知 rkey 报文 `POST :13000 {"type":"send"}` 20s 无响应，`0x11c4_200`/`0x11c5_200`（群/私聊图 URL）6s 超时；
+- 内核 `getRichMediaFilePathForGuild(downloadType=1)` 只算路径不下载，`downloadRichMedia` 对转发子消息无回执不落文件；
+- `picElement.md5HexStr` 可直连 `https://gchat.qpic.cn/gchatpic_new/0/0-0-<MD5大写>/0`，**无需 rkey** 即返回原图（字节数与 `picElement.fileSize` 完全一致）。
+
+**改动（本地改码，待主管推仓上线）**
+- `bin\llbot\llbot.js`：`GetForwardMsg._handle` 内联转发图片，取图顺序 本地原图 → `gchat.qpic.cn` MD5 → 旧 rkey URL；单图 ≤8 MiB / 单次 ≤10 MiB / 单段 6s 超时 / 只收 JPEG·PNG·WEBP·GIF 魔数；写 `data.base64`、`data.base64_mime`，`url` 保持不变；新增 `image_base64` 参数（默认 true，可关）。
+- `csbot/ai_runtime/group_media.py`：`_load_forward_image` 缺 rkey 时直接解码 base64、URL 完整仍走原下载、失败回退 base64；base64 复用魔数、16 MiB、PIL 像素上限与 `_store_private_image` 落盘校验；`_fetch_forward` 带 `image_base64=True`；`_node_parts` 支持 OneBot11 节点级 `content`。
+
+**验收**
+- `get_forward_msg(7714978274582341302)`：`retcode=0`，2 图内联（119196 / 158032 字节），PIL 校验 JPEG 864×1920，整次 1.9s；关闭开关时 122ms。
+- 真实 JSON → `read_forward(fetch_images=True)`：2 图 `available`，落盘 PNG 864×1920，`download_group_file(forward_ref)` 可取；0 次公网下载。
+- 单测：`checks/forward_and_group_media_test.py` 61 项全绿（`elo_equivalent_test` / `gcp_migrate_test` 单独跑亦全绿）。
+
+**回滚**：`bin\llbot\llbot.js.bak-fwdimg` 覆盖后只重启 node；`group_media.py` 回退上一提交即可（无 manifest / 表结构变更）。
