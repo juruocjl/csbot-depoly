@@ -480,3 +480,68 @@ Compose 使用 host 网络访问宿主机上仅监听回环地址的 Clash SOCKS
 **首次发布需要数据库迁移，本轮实现不等于已发布。** 新增的 8 张 `schedule_*` 表由审查后的 `csbot/mymigrations/versions/20261102_add_schedule.py` 定义，升级前一版本为 `20260826_add_runtime_config`。不得运行自动生成迁移的 `scripts/upgrade.sh`。发布授权确定后，先备份并验证业务数据库可恢复，核实实际 Alembic 版本与表结构，再执行明确的目标迁移；若既有数据库未纳入 Alembic 版本链，应先审查基线，不盲目 stamp 或执行历史迁移。应用不在启动时创建这些表。
 
 本地检查从后端目录执行 `.venv/bin/python checks/schedule_test.py`、`checks/hltv_watcher_runtime_test.py`、`checks/hltv_watcher_logic_test.py`；前端执行 `node --test checks/*.test.mjs` 和 `npm run build`。合成 SQL/API 和迁移校验使用隔离内存数据库，不连接生产。PostgreSQL 验收可向 `checks/schedule_postgres_check.py` 安全提供指向 `csbot_backup` 的 `CS_DATABASE`，脚本强制测试库并在临时 schema 中执行、回滚迁移和 ORM 流程；HTTP 验收继续使用现有测试令牌。再安排正式迁移及后端发布；前端必须等待对应 Actions 成功后更新 build-output。
+
+---
+
+
+## 2026-12-03 · QQ 登录节点迁移（cgserver NapCat → 本机 Windows LLBot v7.12.15 + PMHQ）
+
+QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器迁至本机 Windows，直连 `gcp` 的 `csbot`。
+
+**新节点**
+- 程序目录：`C:\Users\cjlqwq\Documents\csbot-llbot\`（LLBot v7.12.15，`bin\llbot` + `bin\pmhq`）
+- 运行链路：`pmhq.exe`（按 `pmhq_config.json` 注入官方 QQ `9.9.35-52892` 的 `wrapper.node`）→ `bin\llbot\node.exe llbot.js --pmhq-port=13000`
+- 本机 QQ：`C:\Program Files\Tencent\QQNT`（官方 9.9.35-52892，未覆盖安装）
+- 跨版本偏移：`pmhq_config.json` 显式写入 `send_offset=0x02cee7d0` / `recv_offset=0x02cf0290`，由 `tools\find_wrapper_offsets.py` 静态定位（`wrapper.node` `.pdata` 函数边界 + 历史间距 `0x1ac0` 配对）；QQ 升级后重跑该脚本重算，不会退回远程拉取
+
+**网络暴露面（仅回环）**
+- OneBot 11 反向 WS：`ws://100.91.58.65:8888/onebot/v11/`（出站连接，token 在 `bin\llbot\data\config_669299191.json`）
+- OneBot 11 HTTP：`127.0.0.1:3000`（仅供本机探活，带 Bearer token；**不对 Tailnet 监听**）
+- WebUI：`127.0.0.1:3081`（**不对 Tailnet 监听**）
+- PMHQ：`127.0.0.1:13000`
+
+**启停与自启**
+- 启动/保活：`scripts\start-llbot.ps1`（幂等）；停止：`scripts\stop-llbot.ps1`（`-WithQQ` 连 QQ 一起停）
+- 计划任务 `CSBot-LLBot-Guard`：每 5 分钟静默保活（已关闭“电池供电时停止”）
+- 登录自启：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `CSBot-LLBot`
+
+**本机探活告警**
+- 脚本：`scripts\llbot_health_alert.py`，计划任务 `CSBot-LLBot-HealthAlert` 每分钟执行
+- 探测 `http://127.0.0.1:3000/get_status`（token 运行时从配置读取，不落日志）；判定 `retcode=0 && online=true && good!=false`
+- 连续失败 3 次发 `**[CSBot 严重告警]**`，持续异常 60 分钟冷却提醒；恢复发 `**[CSBot 恢复通知]**`；统一走 `chatctl.py notify --room csbot`
+- 状态持久化：`logs\llbot_health_state.json`；`--dry-run` 可离线模拟全链路（不发真实告警）
+
+**0 外连硬化**
+- `pmhq_config.json` 已内置 send/recv 偏移，启动不再请求 `http://pmhq.luckylillia.com/a.bin`
+- 当前账号无管理员权限，防火墙规则待管理员执行一次：
+  `New-NetFirewallRule -DisplayName 'CSBot Block PMHQ Outbound' -Direction Outbound -Program 'C:\Users\cjlqwq\Documents\csbot-llbot\bin\pmhq\pmhq.exe' -Action Block`
+
+**cgserver 侧**
+- `csbot-health-alert`（`/usr/local/lib/csbot-health-alert.py`，`.bak` 已留）：`PROFILE_EDGE` 已移除 `csbot-napcat` 容器与 `napcat_qq`/`llbot_qq` 探针，只保留云端服务探活，不再跨网探本机；`/etc/csbot-llbot-token` 已删除
+- 旧容器：`csbot-napcat` 为 `stop` + `restart=no`，容器与数据卷保留；回滚命令
+  `sudo docker start csbot-napcat && sudo docker update --restart=unless-stopped csbot-napcat`
+
+---
+
+## 2026-12-03 · 合并转发修复（原生 getMultiMsg + rkey 快速失败）
+
+**结论**：合并转发改为完全走 QQ 客户端原生 `nodeIKernelMsgService/getMultiMsg`，不再依赖 pmhq 的 SSO 收发钩子。
+
+**根因（2026-12-03 实测）**
+- `bin\llbot\llbot.js` 的 `GetForwardMsg._handle` 调原生 `getMultiMsg(peer, rootMsgId, parentMsgId)`，实测返回 `{result:0, msgList:[...]}`（约 4ms）：转发正文已由 QQ 客户端本地缓存（客户端自带 `OnAutoDownloadMultiMsg`），无需 SSO。
+- 真正卡死的是正文里的图片段转换：`OB11Entities` → `ntFileApi.getImageUrl` → `rkeyManager.getRkey()`；rkey 走 `OidbSvcTrpcTcp.0x9067_202`（pmhq SSO），因 52892 的 send/recv 偏移未命中而 15s 超时，且每张图各重试一次，最终 `get_forward_msg` 20s+ 不返回。
+
+**改动（唯一文件 `bin\llbot\llbot.js`，原件已备份为 `llbot.js.bak`）**
+- `RkeyManager.getRkey()`：给 `refreshRkey()` 加 1.5s 快速失败 + 60s 负缓存（`negUntil`），失败不再阻塞消息转换；
+- 钩子修复后能正常拿到 rkey 时行为不变。
+
+**验收数据（`http://127.0.0.1:3000/get_forward_msg`，`message_id=7714978274582341302`）**
+- `retcode=0`；首次 1.5s（等 rkey 快速失败），后续 14–56ms；
+- 返回 1 条正文消息（2 个 image 段，非空）；
+- `get_status`：`online=true / good=true`；`get_login_info`：`user_id=669299191`；`get_group_member_info`：18ms；反向 WS `ws://100.91.58.65:8888/onebot/v11/` 事件上报正常；`CSBot-LLBot-HealthAlert` 最近一次 `LastTaskResult=0`。
+
+**已知限制**
+- `send_offset=0x02cee7d0 / recv_offset=0x02cf0290` 仍未验证命中，pmhq SSO 类接口（rkey、`get_stranger_info`）仍会超时；
+- 因此合并转发里的图片段 URL 暂缺 rkey（`multimedia.nt.qq.com.cn/download` 无 rkey 会 400），文字/表情/文件等段不受影响。
+
+**回滚**：`Copy-Item bin\llbot\llbot.js.bak bin\llbot\llbot.js -Force`，然后只重启 llbot node（`scripts\start-llbot.ps1 -Restart`），不要动 QQ / PMHQ。

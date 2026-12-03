@@ -741,3 +741,66 @@ curl -sS -o /dev/null -w 'http=%{http_code} total=%{time_total}s\n' --max-time 1
 - AI状态完整备份：`/home/ubuntu/backups/layered-memory-code-20260927/ai`；身份条目维护备份/回执：`/home/ubuntu/backups/layered-potter-correction-20260927`；私有哈希计划`/home/ubuntu/backups/layered-memory-plan-20260927.json`。没有生成业务数据库迁移。
 - 首轮静态发布的私有umask使新文件/重建的assets目录不可读，出现403和JS回落HTML；已恢复已跟踪公开文件0644、assets目录0755，JS响应application/javascript，Chrome页面正常。后续静态更新前显式umask022，私有备份仍077。
 - 发布后csbot/mihomo/docker/内存守护timer active、NRestarts=0，6容器运行，Steam ok/loggedOn/friendStatusReady均true；后端内存快照约724MiB。API权限与分层、原文保持检查通过；Chrome基础页显示波特人物称呼及旧手工确认原文，详情可读。
+
+---
+
+
+## 2026-12-03 · QQ 登录节点迁移（cgserver NapCat → 本机 Windows LLBot v7.12.15 + PMHQ）
+
+QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器迁至本机 Windows，直连 `gcp` 的 `csbot`。
+
+**新节点**
+- 程序目录：`C:\Users\cjlqwq\Documents\csbot-llbot\`（LLBot v7.12.15，`bin\llbot` + `bin\pmhq`）
+- 运行链路：`pmhq.exe`（按 `pmhq_config.json` 注入官方 QQ `9.9.35-52892` 的 `wrapper.node`）→ `bin\llbot\node.exe llbot.js --pmhq-port=13000`
+- 本机 QQ：`C:\Program Files\Tencent\QQNT`（官方 9.9.35-52892，未覆盖安装）
+- 跨版本偏移：`pmhq_config.json` 显式写入 `send_offset=0x02cee7d0` / `recv_offset=0x02cf0290`，由 `tools\find_wrapper_offsets.py` 静态定位（`wrapper.node` `.pdata` 函数边界 + 历史间距 `0x1ac0` 配对）；QQ 升级后重跑该脚本重算，不会退回远程拉取
+
+**网络暴露面（仅回环）**
+- OneBot 11 反向 WS：`ws://100.91.58.65:8888/onebot/v11/`（出站连接，token 在 `bin\llbot\data\config_669299191.json`）
+- OneBot 11 HTTP：`127.0.0.1:3000`（仅供本机探活，带 Bearer token；**不对 Tailnet 监听**）
+- WebUI：`127.0.0.1:3081`（**不对 Tailnet 监听**）
+- PMHQ：`127.0.0.1:13000`
+
+**启停与自启**
+- 启动/保活：`scripts\start-llbot.ps1`（幂等）；停止：`scripts\stop-llbot.ps1`（`-WithQQ` 连 QQ 一起停）
+- 计划任务 `CSBot-LLBot-Guard`：每 5 分钟静默保活（已关闭“电池供电时停止”）
+- 登录自启：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `CSBot-LLBot`
+
+**本机探活告警**
+- 脚本：`scripts\llbot_health_alert.py`，计划任务 `CSBot-LLBot-HealthAlert` 每分钟执行
+- 探测 `http://127.0.0.1:3000/get_status`（token 运行时从配置读取，不落日志）；判定 `retcode=0 && online=true && good!=false`
+- 连续失败 3 次发 `**[CSBot 严重告警]**`，持续异常 60 分钟冷却提醒；恢复发 `**[CSBot 恢复通知]**`；统一走 `chatctl.py notify --room csbot`
+- 状态持久化：`logs\llbot_health_state.json`；`--dry-run` 可离线模拟全链路（不发真实告警）
+
+**0 外连硬化**
+- `pmhq_config.json` 已内置 send/recv 偏移，启动不再请求 `http://pmhq.luckylillia.com/a.bin`
+- 当前账号无管理员权限，防火墙规则待管理员执行一次：
+  `New-NetFirewallRule -DisplayName 'CSBot Block PMHQ Outbound' -Direction Outbound -Program 'C:\Users\cjlqwq\Documents\csbot-llbot\bin\pmhq\pmhq.exe' -Action Block`
+
+**cgserver 侧**
+- `csbot-health-alert`（`/usr/local/lib/csbot-health-alert.py`，`.bak` 已留）：`PROFILE_EDGE` 已移除 `csbot-napcat` 容器与 `napcat_qq`/`llbot_qq` 探针，只保留云端服务探活，不再跨网探本机；`/etc/csbot-llbot-token` 已删除
+- 旧容器：`csbot-napcat` 为 `stop` + `restart=no`，容器与数据卷保留；回滚命令
+  `sudo docker start csbot-napcat && sudo docker update --restart=unless-stopped csbot-napcat`
+
+---
+
+## 2026-12-03 · 合并转发修复（原生 getMultiMsg + rkey 快速失败）
+
+**结论**：合并转发改为完全走 QQ 客户端原生 `nodeIKernelMsgService/getMultiMsg`，不再依赖 pmhq 的 SSO 收发钩子。
+
+**根因**
+- `GetForwardMsg._handle` 调原生 `getMultiMsg(peer, rootMsgId, parentMsgId)` 实测返回 `{result:0, msgList:[...]}`（约 4ms），转发正文已由 QQ 客户端本地缓存；
+- 卡死点是正文图片段转换触发的 `rkeyManager.getRkey()`（`OidbSvcTrpcTcp.0x9067_202`，pmhq SSO）：52892 send/recv 偏移未命中 → 15s 超时 → 每张图各重试一次 → `get_forward_msg` 20s+ 不返回。
+
+**改动（仅 `bin\llbot\llbot.js`，原件 `llbot.js.bak`）**
+- `RkeyManager.getRkey()` 增加 1.5s 快速失败 + 60s 负缓存；拿到 rkey 的路径行为不变。
+
+**验收**
+- `get_forward_msg(7714978274582341302)`：`retcode=0`，首次 1.5s、后续 14–56ms，返回 1 条非空正文（2 个 image 段）；
+- `online=true/good=true`、`user_id=669299191`、`get_group_member_info` 18ms、反向 WS 正常、探活任务 `LastTaskResult=0`。
+
+**限制**：send/recv 偏移仍未验证命中，rkey 与 `get_stranger_info` 等 SSO 接口仍超时；合并转发图片段 URL 暂缺 rkey（图片下载会 400），文字/表情/文件段正常。
+
+**回滚**：恢复 `llbot.js.bak` 后只重启 llbot node，不动 QQ / PMHQ。
+
+**影响面**：`ai_runtime/group_media.py` 的 `read_forward` 现在能拿到转发正文节点；纯图片转发因 URL 缺 rkey，图片下载会失败，文字转发不受影响。
