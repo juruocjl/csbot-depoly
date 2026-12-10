@@ -1,5 +1,23 @@
 # CSBot 服务器服务清单
 
+## 2026-12-10 CSBot 后端由 `gcp` 平滑迁移至本机 Windows（零 Docker/WSL2 + `cgserver` 远端沙箱）
+
+- 按 `cjl` 拍板方案完成两阶段平滑迁移，将现役后端、PostgreSQL 15 与 Steam Monitor 由 `gcp` 迁至本机 Windows（`100.114.230.23`），保持零 Docker Desktop/WSL2 与极低常驻内存增量，群内离线切换总窗口 **`294.3s`**（因切流前末刻新增 1 条 outbox 触发全量 `state.sqlite3` 零丢数同步 + 全库 `pg_dump/pg_restore`，全程零数据丢失、QQ 零重启）：
+  1. **代码与三端版本**：后端 `csbot` 由 `54057d3dd40d31286a3e2f22af2910d3a970bd11` 经 GitHub 快进至 `343a7c4b2174860f80a3901d0edc0169810ad596`（覆盖跨平台文件锁、Windows 原生 DSH `subprocess` 启动与自动 `.zstd` 会话支持、内置可选静态托管 `ai_runtime/local_static.py`、`screenshot_browser.py` 按需/TTL 与可选 CDP 复用、`cgserver` 远端 Docker 沙箱代理 `scripts/sandbox_proxy.py` + `assets/edge/csbot-sandbox-proxy.service`、无损逆向迁移脚本 `scripts/migrate_daemon_to_subprocess.py` 及 `scripts/windows/` 零闪窗计划任务脚本；保留本地未提交 `assets/edge/homepage.conf` 未触碰）；前端产物 `dist/` 拉齐 `9ceb9f94f043aae2df7daa77d696f5c7ac537cf1`；`steam_monitor_js` 保持 `4c29ee42b4e63f52768e400fc2060b580c0de162`。
+  2. **新拓扑分工**：
+     - **本机 Windows（`100.114.230.23`，15.29 GiB RAM，零 Docker/WSL2）**：
+       - **便携原生 PostgreSQL 15.17**（`C:\Users\cjlqwq\Documents\csbot-local\pg15`，监听 `127.0.0.1:5432` & `::1:5432`，`shared_buffers=16MB`/`work_mem=2MB`/`max_connections=25`/`effective_cache_size=64MB`/`min_wal_size=32MB`，完整恢复 `groupmsg=607,983`，由无管理员权限计划任务 `CSBot-PG15` 守护）；
+       - **CSBot NoneBot 后端**（`.venv\Scripts\python.exe bot.py`，监听 `0.0.0.0:8888`，33 插件全绿加载、内置 `CS_LOCAL_STATIC_ENABLE=1` 替代 `csbot-nginx`、按需无头 Edge `CS_SCREENSHOT_REUSE_BROWSER=0` 空闲 `0 MB`、DSH `CS_AI_DSH_MODE=subprocess` 空闲 `0 MB`，由 `CSBot-Backend` 计划任务经 `production-local.env` 零闪窗守护）；
+       - **Steam Monitor**（原生 `node --max-old-space-size=96 src/index.js`，去 npm 壳，监听 `127.0.0.1:5555`，经本机 Clash Verge `:7890` 连接，`ok/loggedOn/friendStatusReady=true, friendCount=36`，由 `CSBot-SteamMonitor` 计划任务守护）；
+       - **LLBot（`669299191`）**：反向 WS 切回 `ws://127.0.0.1:8888/onebot/v11/`（彻底消除跨洋/DERP 链路），经 `CSBot-LLBot-Guard` 零重启 `QQ.exe` 热更重连成功（旧配置留 `.bak-prelocalmig-20261210`）。
+     - **`cgserver`（`100.101.30.74`，4C / 3.3 GiB RAM）**：
+       - 新增 **`csbot-sandbox-proxy.service`**（仅绑 Tailnet `100.101.30.74:18012`，Bearer Token 存于 `/etc/csbot/sandbox-proxy.env` `0600`，常驻 ~`23 MB`，重建并启用含 `pypdf/openpyxl/python-docx` 的最新 `csbot-ai-python:1` `sha256:a3ed922c09fd...`，旧镜像留 `csbot-ai-python:rollback-20261210`），承载本机 AI `execute_python` 真正 Linux 容器隔离执行并同连接双向回调本机 `csdata`（数据库与凭据绝不离本机）；
+       - `csbot-homepage`（`homepage.conf` 已备份至 `/home/ubuntu/backups/localmig-20261210/`）所有 `/api/*` 反代切至 `http://100.114.230.23:8888` 并为 `/imgs/` 增加 `@local_imgs` 本机回源；`csbot-health-alert.service` 更新 `--remote-backend-url http://100.114.230.23:8888/__health_alert_probe__`（`--dry-run` `issues={}`，`memory_available_mib=2243`）。
+     - **`gcp`（`100.91.58.65`）**：已停用并禁用 `csbot.service`、`csbot-dsh.service`、`csbot-health-alert.timer` 及 `steam_monitor`/`csbot-database`/`csbot-nginx`（`--restart=no`，**原数据 100% 保留供秒级回滚**）；按用户确认保留 **`csbot-matrix-push-proxy.service`**（`:18080`）持续服务 `cgserver` `tuwunel-push-sync` Matrix 手机推送。
+  3. **数据一致性与记忆逆向迁移**：通过 `scripts/migrate_daemon_to_subprocess.py --apply` 将 `gcp` `web-memory/memory.db` 全部 326 条记忆（8 个 scope，0 冲突，全库 `integrity_check=ok`）及 19 个 `.zstd` 对话会话无损迁回本机 `data/ai/scopes/`；预同步全量 `imgs/`（`pic`/`mgz`/`avatar`/`history`/`goodsimg`）。
+  4. **上线验收与本机内存实测**：本机全套回归 283/283 + 阶段 1 `:8889` E2E 预演全绿；生产严格 `ai_preflight.py` 6/6 READY、`local_health.py` `issues=[]`；OneBot `669299191` 在线、Steam `:5555` 三项就绪；公网 `https://cs.ave-mujica.top/`、`/major-homework`、`/ai-chat` 均 HTTP `200`，匿名 `/api/admin/runtime-config` HTTP `401`，公网 `/api/internal/ai-usage` HTTP `403`（本机回环 `200`）；切流后整机可用物理内存由 `6.83 GB` 变为 **`6.52 GB / 15.29 GB`**（净变化约 `0.31 GB`，热态全栈 WorkingSet 合计 `606.2 MB`：PG `172.2` [Private `46.5`] + bot `304.9` + Steam `129.1`，空闲 Edge/DSH/Docker 均为 `0 MB`），详见 [DELIVERY_CHECK.md](DELIVERY_CHECK.md)。
+  5. **下游联动提醒**：本机 `@cost` watcher（`bots/watchers/cost/cost_probe.py`）当前仍指向 `http://100.91.58.65:8888/api/internal/ai-usage`，须由工程群总管切换至 `http://127.0.0.1:8888/api/internal/ai-usage`。
+
 ## 2026-12-02 统一长文合并转发与 AI 群文件下载 / 合并转发阅读上线
 
 - 按 `cjl` 拍板方案（**T1 + 1A + 2A**）完成全机器人长文合并转发收口、消息归档升级、AI 经 `csdata.call` 群文件下载与合并转发阅读及沙箱文档解析镜像升级：

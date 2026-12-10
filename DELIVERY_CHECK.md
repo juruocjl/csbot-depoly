@@ -1,5 +1,21 @@
 # 本地交付验收
 
+## 2026-12-10 CSBot 后端迁至本机 Windows 平滑切换验收
+
+- **`csbot`（`343a7c4b2174860f80a3901d0edc0169810ad596`，含基础改造 `9f68d91` 及预演真机修复 `f6d6d37`~`343a7c4`）**：
+  - Windows 兼容：`ai_runtime/store.py` 跨平台非阻塞独占文件锁（Windows `msvcrt.locking` / POSIX `fcntl.flock`）、`ai_runtime/runner.py` 直调 `node + bin.js` 防闪窗 + 最小 Windows 环境变量白名单 + 自动检测 `.zstd` 会话启用 `sessions.compression=zstd`、`ai_runtime/dsh/bridge.mjs` win32 路径大小写归一化、`plugins/utils/__init__.py` `Path.as_uri()` 修复 `file:///C:/...` 卡片截图及可选 DB 连接池参数；
+  - 低内存截图与内置托管：`ai_runtime/screenshot_browser.py` 新增可选 `CS_SCREENSHOT_CDP_URL`（不杀宿主浏览器）与 `CS_SCREENSHOT_IDLE_TTL_SECONDS` 空闲自动回收，生产启用 `CS_SCREENSHOT_REUSE_BROWSER=0` + 系统原生 Edge（空闲 `0 MB`）；新增 `ai_runtime/local_static.py` 挂载 `/imgs/` 与 `dist/` SPA 替代 `csbot-nginx`；
+  - 远端 Linux Docker 沙箱：新增 `scripts/sandbox_proxy.py` + `assets/edge/csbot-sandbox-proxy.service`（部署于 `cgserver` `100.101.30.74:18012`，仅 Tailnet + Bearer Token，无网络/只读根/`--cap-drop ALL` 容器并同连接双向回调本机 `csdata`），同步改造 `ai_runtime/sandbox.py` 与 `scripts/ai_preflight.py`；
+  - 无损逆向迁移与本机守护：新增 `scripts/migrate_daemon_to_subprocess.py`（无损回拆 326 条记忆与 19 个 `.zstd` 会话，按源 project 目录保留 DSH `header.cwd` 不变式并清理单库 `workspace_scope` 防 `strictScope` 误隐藏）与 `scripts/windows/` 零闪窗启停/计划任务/体检脚本；新增 `checks/local_windows_mig_test.py`（45 项离线单测）。
+- **本机回归与阶段 1 预演实测**：
+  - 全套离线回归 283/283 通过（`local_windows_mig_test.py` 45/45、`screenshot_browser_reuse_test.py`、`source_snapshot_test.py`、`forward_and_group_media_test.py`、`inbound_media_test.py`、`browser_fetch_test.py`、`ai_usage_test.py`、`openai_fallback_test.py`、`check_ai_boundaries.py`、`check_ai_source.py`），`steam_monitor_js` `node --test` 21/21，4 个 `.ps1` 零语法错误，`bridge.mjs` `node --check` 通过；
+  - 阶段 1 `:8889` 零停机预演全通（现役 `gcp` 全程在线）：本机 PG 15.17 恢复 60.8 万群消息、内置静态页 HTTP 200、匿名受保护 API HTTP 401、真实无头 Edge 截网页 `35 KB` PNG 与 HTML 卡片 `5.8 KB` PNG（残留进程 0）、真实 Windows DSH `subprocess` 加载主群 6.4 MB `.zstd` 会话并 `memory_search` 命中返回 `completed`、Windows 跨 Tailnet 调 `cgserver` 沙箱 `EXIT=0`。
+- **阶段 2 受控切流与生产验收（离线窗口 `294.3s`，零 QQ 测试消息、零重启 QQ）**：
+  - 严格生产 `ai_preflight.py` 6/6 READY、`scripts/windows/local_health.py` `issues=[]`；5 项本机计划任务全部 `Ready`；
+  - OneBot V11 `669299191` 经本机回环 `ws://127.0.0.1:8888/onebot/v11/` 在线，Steam `:5555/api/health` 三项 `true`（`friendCount=36`）；
+  - 公网 `https://cs.ave-mujica.top/`、`/major-homework`、`/ai-chat` 均 `200`，匿名 `/api/admin/runtime-config` `401`，公网 `/api/internal/ai-usage` `403`（本机回环 `200`）；`cgserver` `csbot-health-alert --profile edge --dry-run` `issues={}`；
+  - 本机内存实测：迁移前后可用物理内存 `6.83 GB -> 6.52 GB`（净减少约 `0.31 GB`，热态 WorkingSet 合计 `606.2 MB`，其中 PG 15 Private `46.5 MB`、空闲 Edge/DSH/Docker 均 `0 MB`）；`gcp` 原业务已停用保留原数据备秒级回滚，仅留 `csbot-matrix-push-proxy.service` 保 Matrix 推送，详见 [SERVER_SERVICES.md](SERVER_SERVICES.md)。
+
 ## 2026-12-02 统一长文合并转发与 AI 群文件下载 / 合并转发阅读上线验收
 
 - **`csbot`（`2133c548034c4f8860cb4c00c110fd82310676b2`，含功能提交 `9c8ed1c` 与真库列名修复 `2133c54`）**：
