@@ -567,3 +567,35 @@ QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器�
 - 单测：`checks/forward_and_group_media_test.py` 61 项全绿；`checks/elo_equivalent_test.py`（10 项）、`checks/gcp_migrate_test.py`（50 项）单独运行全绿（三模块同进程合并跑会触发既有的 `sys.modules` stub 污染，与本次改动无关）。
 
 **回滚**：`Copy-Item bin\llbot\llbot.js.bak-fwdimg bin\llbot\llbot.js -Force` + 只重启 llbot node；`group_media.py` 恢复 `ai_runtime` 上一次提交即可（无 manifest/表结构变更）。
+
+---
+
+## 2026-12-13 · 同机回环出站 + 含图回复改直发（修复 31s 超时双发与转发卡片裂图）
+
+**现场**：`send_image` 连发 10 张 GIF，`send_group_forward_msg` 30s 超时后回退直发，群里同时出现一张“10 图全裂”的合并转发卡片和一份正常的 10 图直发。
+
+**根因 A（同机绕公网隧道）**：本机 `.env.prod` 未配 `CS_OUTBOUND_IMAGE_URL_BASE`，`plugins/allmsg/outbound_media.py` 使用默认 `https://cs.ave-mujica.top`；llbot 在本机，请求却要经 Cloudflare → Linux 反代 → Tailscale 回到本机 FastAPI。`app.log` 显示 14:54:51~14:55:18 只取走 5 张（单张 0.9~1.6 MiB GIF 需 7~12s），14:55:20 报 `NetWorkError('WebSocket call api send_group_forward_msg timeout')`，`plugins/utils/forward.py` 随即回退直发；llbot 仍把第 6~10 张处理完并发出原卡片 → 双发。
+
+**根因 B（卡片裂图，llbot 只读实证）**：`csbot-llbot/bin/llbot/llbot.js`
+- `SendForwardMsg._handle`（24458-24469）被本机 P0-4 改造后，所有伪合并转发统一走 `handleForwardNode`；
+- `handleForwardNode`（24550-24583）在无 msgInfos 时把 `srcPeer` 固定为 `{chatType: C2C, peerUid: selfInfo.uid}`，逐节点 `sendMessage` 到 Bot 私聊；
+- 只要带 `source/summary/prompt/news`（`csbot` 的 `build_forward_meta` 必带），就在 24591-24595 用 `multiForwardMsg(srcPeer=C2C 自聊, destPeer=C2C 自聊, msgIds)` 生成 `resid`，再把改写后的 ark 卡片手动发到群（24608-24612）；
+- 图片由 `SendElement.pic`（17770-17798）上传并以 C2C 消息落库；`getImageUrl`（53266-53283）按 `appid=1406`（私聊）取 `private_rkey`、`1407`（群）取 `group_rkey`，证实图片资源按会话域绑定。群成员打开这张“私聊生成、再贴到群里”的卡片时图床只认私聊域，10 张全部“加载失败”；文字在 multi-msg 正文里，所以正常；
+- 该链路与节点里的图片写法无关：`file://`/`base64://`/公网 URL 都会被 `handleOb11RichMedia`（18331-18339）落到本地临时文件，再走同一个 `SendElement.pic` → C2C 自聊；能上传完整 multi-msg 资源的 `handleFakeForwardNode`（24506）已被本机 P0-4 补丁停用，llbot 配置也无开关可切。结论：llbot/NTQQ 协议层硬限制，`csbot` 侧改节点格式治不了。
+
+**改动（csbot 子仓库）**
+- `plugins/utils/forward.py`：
+  - 新增 `send_group_image_reply`：文字+多图按原顺序合段直发，10 张图仍是一条消息；文字超 1500 字才按段落切多条，图片统一挂最后一条；caption 只插一次；GIF 原字节透传。
+  - 新增 `split_text_for_direct` 与 `ForwardDeliveryUnknown`：合并转发抛 `NetworkError`（超时/断链）时视为“可能已送达”，不再回退直发，`send_or_forward_group_text` 返回 `{"message_id": None, "delivery": "unknown"}`；只有明确失败（`ActionFailed` 等）才回退。
+- `plugins/cs_ai/__init__.py`：删除 `AI_FORWARD_MIN_IMAGES=4`；`image_items` 非空时一律走 `send_group_image_reply`，仅纯长文本继续 `_send_ai_forward_result`；捕获 `ForwardDeliveryUnknown` 后返回 `None`，不重复发。
+- `plugins/allmsg/outbound_media.py`：`register_routes` 启动时打印一次生效的 base（漏配时能直接从日志看到公网默认值），运行时行为不变。
+- `.env.prod.example`：新增 `CS_OUTBOUND_IMAGE_URL_ENABLE / CS_OUTBOUND_IMAGE_URL_BASE=http://127.0.0.1:8888 / CS_OUTBOUND_IMAGE_MIN_BYTES / CS_OUTBOUND_IMAGE_TTL_SECONDS` 及注释。
+- 单测：`checks/forward_and_group_media_test.py`（+4：超时双发保护、含图直发顺序/长文分段/notes）、`checks/image_send_decouple_test.py`（改写 3 项为“含图不得合并转发”）、`checks/outbound_media_test.py`（+1 回环 URL 与取回字节）。
+
+**回环核查**：`Get-NetTCPConnection -LocalPort 8888` 监听 `0.0.0.0:8888`；`http://127.0.0.1:8888/__health_alert_probe__` 返回 200；`GET /api/outbound-media/<32位token>.png` 返回 404 而非 401/403，证明该路由无鉴权门槛、回环可达。llbot 的 `fetchFile` 用 Node 原生 fetch（不走 HTTP_PROXY），`Host` 头为 `127.0.0.1`，uvicorn 无 TrustedHost 限制。
+
+**验收**：`forward_and_group_media_test` 78 项、`image_send_decouple_test` 31 项、`outbound_media_test` 38 项、`error_alert_test` 26 项全绿；未连接生产库、未发真实 QQ 消息、未改 `csbot-llbot`。
+
+**上线**：主管在 `.env.prod` 追加 `CS_OUTBOUND_IMAGE_URL_BASE=http://127.0.0.1:8888` 后重启后端；llbot 无需改动。
+
+**回滚**：用同目录 `.bak` 覆盖 `plugins/utils/forward.py`、`plugins/cs_ai/__init__.py`、`plugins/allmsg/outbound_media.py`、`.env.prod.example` 与三个 checks 后重启后端；`.env.prod` 删除新增行再重启。

@@ -844,3 +844,26 @@ QQ `669299191` 的 OneBot 11 协议端由 `cgserver` 的 `csbot-napcat` 容器�
 - 单测：`checks/forward_and_group_media_test.py` 61 项全绿（`elo_equivalent_test` / `gcp_migrate_test` 单独跑亦全绿）。
 
 **回滚**：`bin\llbot\llbot.js.bak-fwdimg` 覆盖后只重启 node；`group_media.py` 回退上一提交即可（无 manifest / 表结构变更）。
+
+---
+
+## 2026-12-13 · 同机回环出站 + 含图回复改直发（双发与裂图修复）
+
+**结论**：10 张 GIF 的 `send_group_forward_msg` 因同机却绕公网隧道回拉 31s，撞 30s 超时后回退直发，造成“裂图卡片 + 正常直发”双发；llbot 的合并转发图片又会先落 Bot 私聊（`chatType=1`）再转群，图片资源跨会话失效。现改为：同机出站走 `http://127.0.0.1:8888`，含图回复一律保序合段直发，只有纯长文本继续合并转发；合并转发超时不再盲目回退。
+
+**根因**
+- A：`.env.prod` 未配 `CS_OUTBOUND_IMAGE_URL_BASE`，`plugins/allmsg/outbound_media.py` 默认 `https://cs.ave-mujica.top`；llbot 与后端同机，但请求绕 Cloudflare → Linux 反代 → Tailscale，单张 GIF 7~12s，5 张即耗 27s；`err.log` 14:55:20 记录 `NetWorkError('WebSocket call api send_group_forward_msg timeout')`。
+- B：`csbot-llbot/bin/llbot/llbot.js` 的 `SendForwardMsg._handle`（24458）→ `handleForwardNode`（24550）：无 msgInfos 时 `srcPeer={chatType:C2C, peerUid:self}`，逐节点发到 Bot 私聊；带 `source/summary/prompt/news` 时（`build_forward_meta` 必带）用 `multiForwardMsg(srcPeer=C2C 自聊, destPeer=C2C 自聊, msgIds)`（24591）生成 `resid`，再把改过的 ark 卡片发群（24608）；图片由 `SendElement.pic`（17770）上传为 C2C 资源，`getImageUrl`（53266）按 `appid=1406` 私聊 / `1407` 群取不同 rkey，群内打开即“加载失败”。`handleFakeForwardNode`（24506）正路已被本机 P0-4 补丁停用，配置无开关；改 `csbot` 节点写法（`file://`/`base64://`）仍会走同一 `SendElement.pic`，治不了。
+
+**改动**
+- `plugins/utils/forward.py`：新增 `send_group_image_reply`（文字+多图保序直发，超 1500 字分段、图片挂最后一条）、`split_text_for_direct`、`ForwardDeliveryUnknown`；`NetworkError` 超时不再回退直发，`send_or_forward_group_text` 返回 `delivery=unknown`。
+- `plugins/cs_ai/__init__.py`：移除 `AI_FORWARD_MIN_IMAGES=4`；含图走直发，纯长文才转发；捕获 `ForwardDeliveryUnknown` 后不重复发。
+- `plugins/allmsg/outbound_media.py`：启动时打印生效 base，便于确认是否仍落在公网默认值。
+- `.env.prod.example`：补齐 `CS_OUTBOUND_IMAGE_URL_BASE=http://127.0.0.1:8888` 等 4 个开关与注释。
+- 单测：`forward_and_group_media_test` 78、`image_send_decouple_test` 31、`outbound_media_test` 38、`error_alert_test` 26 项全绿。
+
+**回环核查**：8888 监听 `0.0.0.0`；`127.0.0.1:8888/__health_alert_probe__` 200；`/api/outbound-media/<token>.png` 返回 404（非 401/403），确认路由无鉴权且回环可达。
+
+**上线**：`.env.prod` 追加 `CS_OUTBOUND_IMAGE_URL_BASE=http://127.0.0.1:8888` 后重启后端，llbot 不改。
+
+**回滚**：用同目录 `.bak` 覆盖 `forward.py`、`cs_ai/__init__.py`、`outbound_media.py`、`.env.prod.example` 与三个 checks 后重启；`.env.prod` 删除新增行。
