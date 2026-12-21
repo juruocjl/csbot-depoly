@@ -1,5 +1,23 @@
 # 本地交付验收
 
+## 2026-12-21 AI 记忆系统卸载 `dsh-mneme` 重构为 Markdown 笔记体系验收
+
+- **`csbot`（`d37e57528c13f97e3df632d693fd13485f6a3862`）**：
+  - 卸载 `@modusensus/dsh-mneme` 并清理 `mneme.mjs`、`layered-memory.mjs`、`memory-policy.mjs`、`scripts/check_layered_memory.mjs` 及 `profile.json`/`daemon-launch.mjs` 中的 Mneme 挂点；
+  - 新增 `ai_runtime/dsh/markdown-memory.mjs`（稳定注入 `INDEX.md` 与文件清单 + `memory_list`/`memory_read`/`memory_search`/`memory_write`/`memory_edit`/`memory_delete` 6 个极薄纯文件工具，仅保留 scope 隔离、原子写入、单文件 `64 KiB` / 总计 `512 KiB` / `64` 篇底线）并接入 `bridge.mjs`、`daemon-bridge.mjs`、`runner.py`、`service.py`、`store.py`；
+  - 瘦身 `ai_runtime/persona.py`（保留 `_DRAGON_CORE_UNLOCKS` 全部解锁片段），更新 `plugins/birthday/logic.py` 与只读 `notes/` 零拷贝挂载；
+  - 重写 `ai_runtime/memory_browser.py` 与 `plugins/cs_server/__init__.py` `/api/ai/memory/{scopes,list,detail,save,delete,learn}`（任意登录成员可提交非空学习记忆请求，走正常 AI 对话并携带是否管理员身份，群笔记 `channel="memory"` 不推进 QQ `scopes.cursor`，个人会话 `channel="web"` 保持私密隔离；超管与个人本人保留直编）；
+  - 新增 `scripts/migrate_mneme_to_markdown.py`（默认 `--dry-run`，`--apply --backup-dir` 强制 SQLite Online Backup API 全库热备与 `integrity_check`，1A 精华拆分 + 超长自动分卷无损归档、幂等且零改动原 `memory.db`）；新增 `checks/markdown_memory_test.py`（13 项覆盖 Node 6 工具、Python 浏览/权限/容量/路径安全、迁移幂等与 API 路由）。保留 `assets/edge/homepage.conf`、`data/`、`dist/` 未触碰。
+- **`csbot-front`（源码 `aefef988549f88bc0a54a2baee65c72478b6be62` -> `build-output` `53b9fbcc3060059b4965267c7e91062d2776a850`）**：
+  - 更新 `src/api/schemas.ts`、`src/api/index.ts`、`src/utils/aiTrace.ts`、`src/views/AIChat.vue`；新增零依赖 XSS 安全预览 `src/utils/markdownPreview.ts` 与 `checks/markdownPreview.test.mjs`；重构 `src/views/AIMemory.vue` 为左右分栏 Markdown 笔记面板 + 实时 SSE「提交给 AI 学习」卡片（超管/个人可见直编/新建/删除）。保留 `.delivery-frontend.*`/`.frontend.*`/`.watchstage-*` 未触碰。
+- **本机全套回归与构建实测**：
+  - 后端：`checks/markdown_memory_test.py` 13/13、`checks/birthday_runtime_test.py` 26/26、`checks/ai_base_persona_test.py` 32/32、`checks/openai_runtime_test.py` 30/30、`checks/openai_fallback_test.py` 41/41、`checks/ai_usage_test.py` 30/30、`checks/gcp_migrate_test.py` 49/50（1 skipped POSIX fcntl）、`checks/local_windows_mig_test.py` 44/45（1 skipped POSIX）、`scripts/check_ai_boundaries.py` 4/4、`scripts/check_ai_memory_browser.py` 3/4（1 skipped POSIX）、`scripts/check_ai_source.py` 3/3、`scripts/check_dsh_runtime.py` 12/12（真 DSH 协议含写入/读取/注入/零后台提炼验证）及 `node --check` 全部通过；
+  - 前端：`node --test checks/*.test.mjs` 34/34、`npx tsc --noEmit`、`npm run build` 全绿。
+- **冷备、迁移与生产线上验活（零 QQ 测试消息）**：
+  - 停服冷备至 `C:\Users\cjlqwq\Documents\csbot-local\backups\mdmem-20261221-2140`（92 个 SQLite 文件 `integrity_check=ok`），1A 无损迁移 8 个 scope / 322 条记忆（主群 289 条生成 6 个 `.md` 合计 `87,951` B，个人 7 个 scope 全数无损导出）；
+  - 本机 `CSBot-Backend` 重启就绪（`PID 42820`，OneBot `669299191` 在线，零报错），`local_health.py` `issues=[]`，严格 `ai_preflight.py` 6/6 READY；
+  - 公网 `https://cs.ave-mujica.top/ai-memory`、`index-OyireO_0.js`、`index-DQdRsody.css` 均 `200`，匿名受保护接口 `401`，公网 `/api/internal/ai-usage` `403`（回环 `200`）；既有普通成员会话令牌实测 `/api/ai/memory/{scopes,list,detail}` 全 `200`、`/learn` 空内容 `400`，详见 [SERVER_SERVICES.md](SERVER_SERVICES.md)。
+
 ## 2026-12-10 CSBot 后端迁至本机 Windows 平滑切换验收
 
 - **`csbot`（`343a7c4b2174860f80a3901d0edc0169810ad596`，含基础改造 `9f68d91` 及预演真机修复 `f6d6d37`~`343a7c4`）**：

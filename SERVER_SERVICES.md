@@ -1,5 +1,19 @@
 # CSBot 服务器服务清单
 
+## 2026-12-21 AI 记忆系统彻底卸载 `dsh-mneme` 并重构为纯 Markdown 笔记体系（三端上线）
+
+- 按 `cjl` 拍板方案（**`1A` 精华拆分 + 碎片无损归档**、**`2A-2` 升级版 `/ai-memory` 浏览 + 非空提交学习记忆走正常 AI 对话由模型按管理员身份自主决定是否采纳 + 超管/个人直编**、**`3A` 取消后台 `autoSummarize` 信任主模型自主维护**）完成全链路重构与无损迁移上线：
+  1. **三端代码与产物版本**：
+     - 后端 `csbot`：`0586434f3d6a0dbcc34674a90f393db61979ff66` -> **`d37e57528c13f97e3df632d693fd13485f6a3862`**（本机 Windows 与 `cgserver:/home/ubuntu/csbot` 均经 GitHub `pull --ff-only` 对齐；`cgserver` 未启动 `csbot.service`；保留本地未提交 `assets/edge/homepage.conf` 未触碰）；
+     - 前端 `csbot-front`：`182efb6242b9c82303132466aea9c2ccb9e6de42` -> **`aefef988549f88bc0a54a2baee65c72478b6be62`**，经 GitHub Actions 构建推送 `build-output` **`53b9fbcc3060059b4965267c7e91062d2776a850`**（`index-OyireO_0.js` / `index-DQdRsody.css`，本机 `csbot/dist` 与 `cgserver:/home/ubuntu/csbot/dist` 均以 `pull --ff-only` 对齐）。
+  2. **核心架构变更**：
+     - 卸载 `@modusensus/dsh-mneme` 依赖，删除 `mneme.mjs` / `layered-memory.mjs` / `memory-policy.mjs` 与后台 `memory_extract` / `memory_verify` 副链路（`output_guard` 与 OpenAI->`deepseek-flash` 兜底保持不变）；
+     - 新增纯文件级 `ai_runtime/dsh/markdown-memory.mjs`（每轮稳定注入 `notes/INDEX.md` 与文件清单，暴露 `memory_list`/`memory_read`/`memory_search`/`memory_write`/`memory_edit`/`memory_delete` 6 个极薄工具，仅保留 scope 隔离、原子写、单文件 `64 KiB` / 总量 `512 KiB` / `64` 篇轻量底线，零内容审查）；
+     - `plugins/birthday/` 改为直接只读挂载主群 `scopes/<scope>/notes/`（零拷贝、零 SQLite 备份）；
+     - 重写 `ai_runtime/memory_browser.py` 与 `/api/ai/memory/{scopes,list,detail,save,delete,learn}`：任意本群登录成员可提交非空学习/修改请求，作为一轮正常 AI 对话（群记忆 `channel="memory"` 不推进 QQ `scopes.cursor`，个人会话 `channel="web"` 保持私密隔离）携带「学习记忆 + 提交者 QQ + 是否管理员」由模型自主判断是否采纳，并通过现有 `/api/ai/events` SSE 实时流式展示；超管与个人会话本人保留直接编辑/新建/删除 `.md`。
+  3. **一致性冷备与 1A 无损迁移**：停服确认 `active_runs=0, pending_outbound=0` 后，执行 `scripts/migrate_mneme_to_markdown.py --apply --backup-dir C:\Users\cjlqwq\Documents\csbot-local\backups\mdmem-20261221-2140`，完成全部 **92 个 SQLite 文件**（`state.sqlite3` 400 MB + 90 个 scope `memory.db` + `web-memory/memory.db`）一致性热备（全量 `PRAGMA integrity_check == ok`），保留所有原始 `memory.db` 未删改；完成 8 个非空 scope 共 **322 条**记忆 1A 无损迁移（主群 289 条拆分为 `INDEX.md` + `members.md` + `glossary.md` + `topics.md` + `archive-legacy-1.md` + `archive-legacy-2.md`，合计 `87,951` 字节；7 个个人会话全部无损导出）。
+  4. **上线验活**：重启本机 Windows `CSBot-Backend`（`PID 42820`，5s 就绪，33 插件与 DB 结构校验全绿、OneBot V11 `669299191` 已连接）；`local_health.py` `issues=[]`、`ai_preflight.py` 6/6 READY；公网 `https://cs.ave-mujica.top/ai-memory` 及新产物均 `200`，匿名受保护接口均 `401`，公网 `/api/internal/ai-usage` `403`（回环 `200`）；既有普通成员令牌实测 `/api/ai/memory/{scopes,list,detail}` 全部 `200`（`isAdmin=False, group_canDirectEdit=False, total=6`）且 `/learn` 空文本返回 `400`，详见 [DELIVERY_CHECK.md](DELIVERY_CHECK.md)。
+
 ## 2026-12-10 CSBot 后端由 `gcp` 平滑迁移至本机 Windows（零 Docker/WSL2 + `cgserver` 远端沙箱）
 
 - 按 `cjl` 拍板方案完成两阶段平滑迁移，将现役后端、PostgreSQL 15 与 Steam Monitor 由 `gcp` 迁至本机 Windows（`100.114.230.23`），保持零 Docker Desktop/WSL2 与极低常驻内存增量，群内离线切换总窗口 **`294.3s`**（因切流前末刻新增 1 条 outbox 触发全量 `state.sqlite3` 零丢数同步 + 全库 `pg_dump/pg_restore`，全程零数据丢失、QQ 零重启）：
